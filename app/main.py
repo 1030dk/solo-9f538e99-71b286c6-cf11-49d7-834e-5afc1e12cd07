@@ -20,6 +20,7 @@ from .models import (
     SampleIn,
 )
 from .store import (
+    ClaimClientDisconnected,
     ClaimEnded,
     ClaimTemporarilyEmpty,
     PackApiError,
@@ -38,6 +39,9 @@ app = FastAPI(
         "最后 `POST /rounds/{id}/finish` 报送完成。\n"
         "3. 训练端 `GET /rounds/{id}/claim` 领包；未确认期间重复领取返回原包；"
         "`POST /rounds/{id}/packages/{no}/ack` 凭包号确认释放名额。\n"
+        "   领包最长等待从服务收到该条请求时算起（含领包编排排队），"
+        "多条请求并发空轮时各自只消费自己的等待预算；"
+        "若连接在封包提交前断开，本次领取撤销、样本留队，其他在线请求不受影响。\n"
         "4. 无样本时区分 `status=empty`（暂空，可继续等）与 HTTP 410 "
         "`status=ended`（已结束）。\n\n"
         "所有状态保存在进程内存中，适合单训练端/单容器场景。"
@@ -95,6 +99,25 @@ async def claim_ended_handler(_: Request, exc: ClaimEnded) -> JSONResponse:
             "finished": True,
             "package_count": exc.package_count,
             "acked_count": exc.acked_count,
+        },
+    )
+
+
+@app.exception_handler(ClaimClientDisconnected)
+async def claim_client_disconnected_handler(
+    request: Request, exc: ClaimClientDisconnected
+) -> JSONResponse:
+    # 断连发生在封包提交点之前：存储层已撤销领取、样本留队。
+    # 真实 TCP 连接通常已关闭，此响应大概率无法送达；499 仅用于
+    # ASGI 直连/测试等仍能观察到响应的场景记录语义（客户端主动断开）。
+    return JSONResponse(
+        status_code=499,
+        content={
+            "status": "cancelled",
+            "code": "CLAIM_CANCELLED_CLIENT_DISCONNECTED",
+            "round_id": exc.round_id,
+            "message": "领包连接在封包前断开，本次领取已撤销；待领样本仍在队列，"
+            "其他在线请求可继续领包。",
         },
     )
 
@@ -223,11 +246,26 @@ async def submit_sample(round_id: str, body: SampleIn) -> dict:
                 }
             },
         },
+        499: {
+            "description": "客户端在封包前断开连接：本次领取撤销，样本留队"
+            "（真实连接已关闭时响应不可达；仅 ASGI/测试场景可见）。",
+            "content": {
+                "application/json": {
+                    "example": {
+                        "status": "cancelled",
+                        "code": "CLAIM_CANCELLED_CLIENT_DISCONNECTED",
+                        "round_id": "r-1",
+                    }
+                }
+            },
+        },
         404: {"description": "轮次不存在"},
     },
 )
-async def claim_package(round_id: str) -> dict:
-    return await store.claim(round_id)
+async def claim_package(round_id: str, request: Request) -> dict:
+    # 注入断连探测：存储层在等待切片与封包提交点前复查；
+    # 最长等待预算从本请求进入服务时算起（含 claim_lock 排队）。
+    return await store.claim(round_id, is_disconnected=request.is_disconnected)
 
 
 @app.post(

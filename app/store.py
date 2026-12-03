@@ -16,11 +16,20 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
 from .packing import Sample, build_package, select_combo
+
+# 断连探测轮询间隔：等待期间按此时长切片检查客户端是否已断开，
+# 既保证断连后 ~一个间隔内撤销领取，又不会频繁打扰 ASGI receive 通道。
+DISCONNECT_POLL_INTERVAL = 0.05
+
+# 断连探测回调：由 HTTP 层注入（FastAPI 的 Request.is_disconnected），
+# 存储层不依赖具体 Web 框架；返回 True 表示封包前已收到断连通知。
+DisconnectProbe = Callable[[], Awaitable[bool]]
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +100,19 @@ class ClaimTemporarilyEmpty(Exception):
         self.waited_ms = waited_ms
         self.claim_wait_seconds = claim_wait_seconds
         self.queued_samples = queued_samples
+
+
+class ClaimClientDisconnected(Exception):
+    """封包提交前探测到训练端已断连，本次领取撤销（不封包、不移样本）。
+
+    断连发生在封包提交点之前：队列样本原样保留，claim_lock/round.lock
+    随异常传播释放，其他在线请求可立即按原规则领包。若包已经封好
+    （提交点之后才断连），则包作为已提交的未确认包保留，重领仍返回原包。
+    """
+
+    def __init__(self, round_id: str):
+        self.round_id = round_id
+        super().__init__(f"领包连接 {round_id!r} 在封包前断开，本次领取已撤销")
 
 
 # ---------------------------------------------------------------------------
@@ -312,25 +334,87 @@ class RoundStore:
     # 训练端：领包 / 重领 / 确认
     # ------------------------------------------------------------------
 
-    async def claim(self, round_id: str) -> dict[str, Any]:
+    @staticmethod
+    async def _probe_disconnected(probe: DisconnectProbe | None) -> bool:
+        """非阻塞式断连复查；探测回调缺失或报错时按“未断连”处理。"""
+        if probe is None:
+            return False
+        try:
+            return bool(await probe())
+        except Exception:  # 探测通道异常不得阻断正常领包流程
+            return False
+
+    async def _wait_cond_or_disconnect(
+        self,
+        cond: asyncio.Condition,
+        timeout: float,
+        probe: DisconnectProbe | None,
+    ) -> str:
+        """在 Condition 上等待唤醒，直到超时；等待期间切片探测断连。
+
+        返回值：
+        * ``"notify"``：cond 被 notify（或伪唤醒），调用方回主循环重新选样/判定；
+        * ``"timeout"``：预算耗尽，调用方按 deadline 走到时限封包/暂空分支；
+        * ``"disconnect"``：封包前收到断连通知，调用方撤销本次领取。
+
+        切片等待（每 ``DISCONNECT_POLL_INTERVAL`` 秒）保证断连后最迟一个
+        轮询间隔内被发现并释放 claim_lock，不会让断连请求占着编排锁等满窗口。
+        每次 ``wait_for(cond.wait(), ...)`` 超时取消后，``Condition.wait``
+        的 finally 会重新取得底层锁，因此回到调用方时锁状态与进入时一致。
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout)
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return "timeout"
+            if await self._probe_disconnected(probe):
+                return "disconnect"
+            slice_timeout = (
+                min(DISCONNECT_POLL_INTERVAL, remaining)
+                if probe is not None
+                else remaining
+            )
+            try:
+                await asyncio.wait_for(cond.wait(), timeout=slice_timeout)
+            except asyncio.TimeoutError:
+                # 切片到点（无探测时即整段超时）：回循环重判 deadline 与断连。
+                continue
+            return "notify"
+
+    async def claim(
+        self,
+        round_id: str,
+        *,
+        is_disconnected: DisconnectProbe | None = None,
+    ) -> dict[str, Any]:
         round_obj = self.get_round(round_id)
+        loop = asyncio.get_running_loop()
+
+        # 计时起点是“服务收到本条请求”的时刻，且早于 claim_lock 排队：
+        # 最长等待预算与暂空/封包 wait_ms 都从这里算起，排队耗时计入等待。
+        # 因此多条请求同时空轮领包时，后到请求拿到锁后只消费剩余预算，
+        # 不会“排完队再等一个完整窗口”。
+        received_at = loop.time()
+        deadline = received_at + round_obj.config.claim_wait_seconds
 
         # claim_lock 串行化同一轮的领包编排，避免两个并发 claim 各封一个包。
         async with round_obj.claim_lock:
-            # 已有未确认包：重领原包。
+            # 已有未确认包：重领原包，不重新选样、不生成新包号。
+            # 封包是提交点：已封好的包不受后续断连影响，重领永远返回原包。
             async with round_obj.lock:
                 if round_obj.outstanding is not None:
                     pkg = round_obj.outstanding
                     pkg.reclaim_count += 1
                     return pkg.to_response(replayed=True)
 
-            loop = asyncio.get_running_loop()
-            start_monotonic = loop.time()
-            deadline = start_monotonic + round_obj.config.claim_wait_seconds
-
             # cond 复用 round_obj.lock；wait 期间释放锁，样本提交可进入。
             async with round_obj.cond:
                 while True:
+                    # 拿到编排权后先复查：可能在 claim_lock 排队期间客户端已断开。
+                    if await self._probe_disconnected(is_disconnected):
+                        raise ClaimClientDisconnected(round_id)
+
                     # 防御性复查（claim_lock 已保证编排串行）。
                     if round_obj.outstanding is not None:
                         pkg = round_obj.outstanding
@@ -346,17 +430,18 @@ class RoundStore:
                             )
                         remaining = deadline - loop.time()
                         if remaining <= 0:
+                            # waited_ms 从收到请求算起，包含 claim_lock 排队时间。
                             raise ClaimTemporarilyEmpty(
                                 round_id,
-                                waited_ms=(loop.time() - start_monotonic) * 1000.0,
+                                waited_ms=(loop.time() - received_at) * 1000.0,
                                 claim_wait_seconds=round_obj.config.claim_wait_seconds,
                                 queued_samples=len(round_obj.queue),
                             )
-                        # asyncio.Condition.wait 本身不支持 timeout，用 wait_for 封顶。
-                        try:
-                            await asyncio.wait_for(round_obj.cond.wait(), timeout=remaining)
-                        except asyncio.TimeoutError:
-                            pass
+                        outcome = await self._wait_cond_or_disconnect(
+                            round_obj.cond, remaining, is_disconnected
+                        )
+                        if outcome == "disconnect":
+                            raise ClaimClientDisconnected(round_id)
                         continue
 
                     combo = select_combo(round_obj.queue, round_obj.config.pack_len)
@@ -375,13 +460,19 @@ class RoundStore:
                             pass  # 到时限，用当前最优组合封包
                         else:
                             # 未达期望量：等新样本；notify 后回到循环重新选组合。
-                            try:
-                                await asyncio.wait_for(
-                                    round_obj.cond.wait(), timeout=remaining
-                                )
-                            except asyncio.TimeoutError:
-                                pass
+                            outcome = await self._wait_cond_or_disconnect(
+                                round_obj.cond, remaining, is_disconnected
+                            )
+                            if outcome == "disconnect":
+                                raise ClaimClientDisconnected(round_id)
                             continue
+
+                    # 封包提交点前的最后一次断连复查：此刻之前收到断连通知就
+                    # 撤销本次领取（不删队列、不建包、不置 outstanding）；
+                    # 此后的移除样本/建包是无 await 的同步提交段，一旦执行，
+                    # 包即成为“已封好的未确认包”，断连也不影响其重领与确认。
+                    if await self._probe_disconnected(is_disconnected):
+                        raise ClaimClientDisconnected(round_id)
 
                     # 封包：从队列移除入选样本。
                     chosen_ids = {s.sample_id for s in combo}
@@ -399,7 +490,7 @@ class RoundStore:
                     )
                     payload = built.to_dict()
 
-                    wait_ms = (loop.time() - start_monotonic) * 1000.0
+                    wait_ms = (loop.time() - received_at) * 1000.0
                     package = Package(
                         no=package_no,
                         round_id=round_id,

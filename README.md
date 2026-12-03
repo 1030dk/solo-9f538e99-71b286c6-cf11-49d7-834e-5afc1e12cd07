@@ -17,7 +17,7 @@
 | --- | --- |
 | 开轮填包长，至多 256 | `POST /rounds` 的 `pack_len`，Pydantic 约束 `1..=256`，越界 422 |
 | 期望最低 token 数 | `min_tokens`；当前最优组合真实 token ≥ 它时立即提前封包 |
-| 领包最长等待时间 | `claim_wait_seconds`（秒，≥0）；既是凑包等新样本的预算，也是 claim 长轮询预算，到点用当前最优组合封包 |
+| 领包最长等待时间 | `claim_wait_seconds`（秒，≥0）；既是凑包等新样本的预算，也是 claim 长轮询预算，到点用当前最优组合封包。**预算从服务收到该条请求的时刻算起（早于 `claim_lock` 排队），暂空回执 `waited_ms` 与封包 `wait_ms` 都包含编排排队时间**；多条请求并发空轮时，后到请求拿锁后只消费剩余预算，不会再等一个完整窗口 |
 | 未确认样本数上限 | `max_unconfirmed_samples`；未确认样本（待队列 + 唯一未确认包内）达限后，新提交返回 `409 unconfirmed_quota_exceeded` |
 | 生产端陆续提交编号唯一的 token ID 序列，最后报送完 | `POST /rounds/{id}/samples`（`sample_id` 轮次内唯一，重复 409；不传则自动编号）；`POST /rounds/{id}/finish` |
 | 样本整条入包，长度不超包长 | 提交时校验 `len(token_ids) <= pack_len`，超长 `422 sample_too_long`；打包从不拆分样本 |
@@ -37,9 +37,9 @@
 | 凭包号确认才释放名额 | `POST /rounds/{id}/packages/{package_no}/ack`；只有确认号等于当前 outstanding 包才清槽并释放该包样本配额 |
 | 重复确认不推进 | 对已确认/历史包的 ack 返回 `duplicate=true, advanced=false`，幂等，不重复释放、不动当前新包、不推进包号 |
 | 无样本时区分暂空和已结束 | 进行中且等满窗口无样本：`HTTP 200 {"status":"empty",...}`；finish 且队列排空、无未确认包：`HTTP 410 {"status":"ended",...}` |
-| 附样例 | `examples/demo_client.py`（63 项客户端自检）、`examples/curl_walkthrough.sh` |
-| Docker Compose 启动，从 /docs 操作 | `Dockerfile` + `docker-compose.yml`，启动后访问 `/docs` |
-| 自测晚到和重领 | `tests/test_api.py` 中 `test_late_arrival_*`、`test_happy_path_...`、`test_concurrent_claims_...` 等 21 个用例全部通过 |
+| 附样例 | `examples/demo_client.py`（63 项客户端自检）、`examples/curl_walkthrough.sh`、`scripts/verify_claim_fix.py`（claim 修复三主线 38 项断言） |
+| Docker Compose 启动，从 /docs 操作 | `Dockerfile` + `docker-compose.yml`（已用 Compose v2.32.4 `config` 校验），启动后访问 `/docs` |
+| 自测晚到、重领与本次两项修复 | `tests/test_api.py` 14 个 + `tests/test_packing.py` 7 个 + `tests/test_claim_fixes.py` 5 个，**共 26 个用例全部通过**；真实 uvicorn 上 `scripts/verify_claim_fix.py` 38/38 通过 |
 
 ---
 
@@ -53,13 +53,15 @@
 │   ├── store.py       # 轮次状态机、asyncio 编排、配额、重领/确认
 │   └── packing.py     # 选样 DP、补齐、位置/因果掩码/标签构造（纯函数）
 ├── tests/
-│   ├── test_packing.py  # 选样算法与张量约定单测（7 个）
-│   └── test_api.py      # HTTP 端到端/并发/晚到/重领/配额/空结束（14 个）
+│   ├── test_packing.py       # 选样算法与张量约定单测（7 个）
+│   ├── test_api.py           # HTTP 端到端/并发/晚到/重领/配额/空结束（14 个）
+│   └── test_claim_fixes.py   # 计时起点/排队计入、断连撤销、裸 TCP 断连复测（5 个）
 ├── examples/
-│   ├── demo_client.py     # 零依赖端到端样例（含客户端张量复核）
+│   ├── demo_client.py     # 零依赖端到端样例（含客户端张量复核，63 项检查）
 │   └── curl_walkthrough.sh# curl 全流程脚本
 ├── scripts/
-│   └── run_selftest.sh    # pytest + 起服务 + 跑样例 的一键自测
+│   ├── run_selftest.sh      # pytest + 起服务 + 跑样例 + claim 修复复测 的一键自测
+│   └── verify_claim_fix.py  # 三主线真实 HTTP 复测（并发暂空/断连后交样/原包重领，38 项断言）
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt       # 运行依赖（与实测版本对齐）
@@ -189,9 +191,13 @@ curl -X POST http://localhost:8000/rounds -H 'Content-Type: application/json' -d
    "package_count":N,"acked_count":M}`**：已 finish、队列空且无未确认包
    ——“已结束”，客户端停止。
 
-封包时序：claim 开始即记录 deadline=`now + claim_wait_seconds`；
-先做一次最优组合选择，若不满足封包条件则在 Condition 上等待新样本
-（每次被唤醒都重新选组合），直到满足任一封包条件。`wait_ms` 即该窗口耗时。
+封包时序：claim 一进入存储层（**早于 `claim_lock` 排队**）即记录
+`received_at` 并令 `deadline=received_at+claim_wait_seconds`；先做一次最优
+组合选择，若不满足封包条件则在 Condition 上等待新样本（等待按 50ms 切片，
+每片复查一次客户端断连；每次被唤醒都重新选组合），直到满足任一封包条件。
+`wait_ms`/暂空 `waited_ms` 均以 `received_at` 为起点，因此包含同一轮
+`claim_lock` 的排队时间。若在封包提交点前探测到连接已断开，本次领取撤销
+（见第 7 节），不会封包。
 
 ### 5.5 `POST /rounds/{round_id}/packages/{package_no}/ack` —— 确认包
 
@@ -285,29 +291,56 @@ row 5..7 (pad): 0 0 0 0 0 0 0 0      # 填充查询行全屏蔽
   即“已提交但尚未被包级确认”的全部样本；ack 按包号整包释放。
 - 重复 ack、错误包号、ack 旧包但已有新包等场景均有测试覆盖
   （`test_historical_duplicate_ack_must_not_clear_new_outstanding`）。
-- 客户端断开会取消正在等待的 claim，不会留下半成品包；未封包的样本仍在队列。
+- 客户端断开处理（`GET /claim` 注入 `Request.is_disconnected` 探测）：等待循环以
+  50ms 切片在 `Condition` 等待与断连复查之间交替，循环顶与**封包提交点前**各有一次
+  断连复查。封包前收到断连通知即抛 `ClaimClientDisconnected`（HTTP 映射 499
+  `CLAIM_CANCELLED_CLIENT_DISCONNECTED`，真实连接已关闭时响应不可达），本次领取
+  撤销：不删队列、不建包、不置 `outstanding`，并随异常释放 `claim_lock`，其他在线
+  请求可立即按原规则领包，无人领时晚到样本留在队列。封包提交（移除样本→建包→置
+  outstanding）是无 await 的同步段，一旦完成即为“已封好的未确认包”，之后断连不影响
+  它：重领仍返回原包号/包体，只有 ack 才释放样本名额。
+- 计时口径：`RoundStore.claim` 在进入 `claim_lock` 之前记录 `received_at`，
+  `deadline = received_at + claim_wait_seconds`；并发空轮的多条请求各自带绝对截止
+  时刻，先到者用满窗口返回 `empty`，排队的后到者在锁内只等待剩余预算（通常立即
+  到期），其 `waited_ms` 含排队耗时。
 
 ---
 
 ## 8. 自测结果（摘要，完整见 `TEST_REPORT.md`）
 
-- `pytest tests/ -q`：**21 passed**（算法 7 + API 14），其中明确包含：
-  - 晚到样本：claim 等待 0.5s 后提交长度 24 的样本，与队首 6 长度样本
-    同包封包（合计 30 达到 `min_tokens=30`，`wait_ms≈801` 的真实样例见下）；
-  - 晚到且更优填充：等待中出现零填充组合立即封包；
-  - 重领：并发/串行两次 claim 得到同一包号，`replayed` 一 False 一 True；
-  - 重复确认幂等不推进、旧包重复 ack 不清新包；
-  - 配额达限 409、ack 释放后可再提交；
-  - 暂空 200 / 结束 410；finish 把低于期望量的残余队列立即封包。
+- `pytest tests/ -q`：**26 passed**（算法 7 + API 14 + claim 修复回归 5），
+  连续 3 轮全量、计时/断连用例重复 5 轮均稳定通过。新增回归：
+  - `test_concurrent_empty_claims_budget_includes_queue`：4 条空轮 claim
+    经 ASGI 并发，整批墙钟 ≈ 一个窗口（W=0.6s 时实测 ~0.62s；旧代码
+    ~2.4s），每条 `waited_ms` 与其客户端实测同量级（排队计入）；
+  - `test_disconnected_while_waiting_revokes_claim_and_later_claim_wins`、
+    `test_disconnect_at_pre_seal_checkpoint_revokes_without_package`、
+    `test_probe_error_does_not_block_claim`：存储层可控探测，断连即撤销、
+    样本留队、锁释放、在线续领封 1 号包、重领同包、ack 释放；
+  - `test_live_disconnect_then_submit_reclaim_and_ack`：线程内真实 uvicorn
+    + 裸 TCP FIN 断连，端到端复测“断连后交样不封包 → 新连接领原序包 →
+    重领原包 → ack → 410”。
+- 真实 uvicorn + `scripts/verify_claim_fix.py`（stdlib，裸 socket 断连）：
+  **38/38 项断言通过，退出码 0**。关键实测（W=0.8s，4 并发空轮）：
+  整批墙钟 `wall=806~813ms`，四条请求客户端耗时 802~812ms、
+  `waited_ms=801~802ms`；同脚本对**修复前基线**（`git archive HEAD`
+  取出的旧代码）复跑为 **29/38**，精确复现两个缺陷：墙钟 `3204ms`
+  （req3 客户端耗时 3203ms、`waited_ms` 仅 800），断连后交样场景
+  `package_count=1 queued=0 outstanding=1`（死连接的旧 claim 把晚到样本封成
+  1 号包）。
 - 真实 uvicorn + `examples/demo_client.py`：**63 项检查全部 ✅，退出码 0**，
   其中晚到包实测 `wait_ms=801.0`、`padding_count=0`，并打印了 24×24
   块内因果掩码可视化；该样例用**系统 Python 3.11.2（无第三方包）**同样跑通。
-- `examples/curl_walkthrough.sh` 打真实服务：全流程 exit 0；
-  其中“无晚到样本 + `min_tokens=20` + 等待 3s”实测到时限封包
-  `wait_ms=3000.0, padding=18`；重领 `replayed=true`；空响应
-  `HTTP 200 status=empty waited_ms=3000`；结束 `HTTP 410 status=ended`。
+- `examples/curl_walkthrough.sh` 打真实服务（含端口 8000、Dockerfile 同款
+  启动命令）：全流程 exit 0；其中“无晚到样本 + `min_tokens=20` + 等待 3s”
+  实测到时限封包 `wait_ms=3000.0, padding=18`；重领 `replayed=true`；
+  空响应 `HTTP 200 status=empty waited_ms=3000`；结束 `HTTP 410 status=ended`。
 - `/docs` 返回 200（Swagger UI 标题为中文服务名），`/openapi.json`
-  含全部 9 个路径、10 个 schema；`docker-compose.yml` 通过 YAML 结构校验。
+  含全部 9 个路径、10 个 schema，`/rounds/{id}/claim` 文档响应新增
+  `499 CLAIM_CANCELLED_CLIENT_DISCONNECTED`；`docker-compose.yml` 经
+  Compose v2.32.4 `config` 校验通过（本沙箱无 Docker daemon，`up` 实测
+  报 `Cannot connect to the Docker daemon at unix:///var/run/docker.sock`，
+  容器内启动命令已用同一 uvicorn 命令在 0.0.0.0:8000 实测，详见 TEST_REPORT）。
 
 复现：
 
@@ -323,12 +356,16 @@ PYTHON=python3 bash scripts/run_selftest.sh
 
 ## 9. 待补事项 / 已知限制（交付时如实说明）
 
-1. **Docker 镜像未在本沙箱实际构建**：本环境没有 `docker`/compose 守护进程
-   （也无 root 安装），因此只做了 Compose YAML 结构校验，并以
-   `Dockerfile` 中完全相同的启动命令
-   `uvicorn app.main:app --host 0.0.0.0 --port 8000` 在本机实测通过。
-   在装有 Docker 的机器上 `docker compose up --build` 应可直接启动；
-   首次构建需访问 PyPI 与 Docker Hub 拉取 `python:3.11-slim`。
+1. **Docker 镜像未在本沙箱实际构建/启动**：本环境无 `docker`/compose 守护进程
+   （无 `/var/run/docker.sock`、无 root/能力、无容器运行时），已下载独立
+   Compose v2.32.4 执行 `docker-compose config` 校验 `docker-compose.yml`
+   通过，并实测 `docker-compose up --build -d` 以
+   `Cannot connect to the Docker daemon at unix:///var/run/docker.sock` 失败
+   （环境限制，非配置问题）。已用 `Dockerfile` 中完全相同的启动命令
+   `uvicorn app.main:app --host 0.0.0.0 --port 8000` 在本机起服务，
+   `/docs`、`/openapi.json`、curl 走查与 38 项修复复测均通过；在装有 Docker
+   的机器上 `docker compose up --build` 应可直接启动，首次构建需访问 PyPI
+   与 Docker Hub 拉取 `python:3.11-slim`。
 2. **纯内存存储、单进程**：轮次/包状态不持久化，容器重启或多副本会丢状态，
    也不支持多 worker 共享。题目定位是“单训练端打包 API”，单容器足够；
    若要生产高可用，需把轮次状态迁到 Redis/Postgres 并用分布式锁/队列。
